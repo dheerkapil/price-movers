@@ -77,9 +77,9 @@ CSV_PATH = Path(__file__).resolve().with_name("price_movers.csv")
 XLSX_PATH = Path(__file__).resolve().with_name("price_movers.xlsx")
 SHEET_NAME = "movers"
 
-# Fixed-date NSE holidays (certain every year). Variable-date holidays - Holi,
-# Diwali, Id, Good Friday etc. - must be added here by hand each January when
-# NSE publishes the next year's calendar. See README.
+# Fallback only: fixed-date NSE holidays, which are the same every year. The
+# full calendar - including the variable dates - is read from
+# projects/common/nse_holidays.json (see shared_holiday_dates below).
 NSE_FIXED_HOLIDAYS = {
     "01-26",  # Republic Day
     "05-01",  # Maharashtra Day
@@ -87,6 +87,30 @@ NSE_FIXED_HOLIDAYS = {
     "10-02",  # Gandhi Jayanti
     "12-25",  # Christmas
 }
+
+# Shared NSE calendar, maintained by ivp-ivr-analysis from NSE's holiday-master
+# API and refreshed weekly. This is what covers the variable-date holidays -
+# Holi, Diwali, Id, Good Friday - that the fixed list above cannot know about.
+# Falls back silently to the fixed list if the file is missing or unreadable.
+_SHARED_HOLIDAYS = (Path(__file__).resolve().parent.parent
+                    / "common" / "nse_holidays.json")
+_shared_cache = None
+
+
+def shared_holiday_dates():
+    """Every ISO date in the shared calendar, or an empty set."""
+    global _shared_cache
+    if _shared_cache is None:
+        dates = set()
+        try:
+            payload = json.loads(_SHARED_HOLIDAYS.read_text())
+            for year_block in (payload.get("holidays") or {}).values():
+                if isinstance(year_block, dict):
+                    dates.update(year_block.keys())
+        except Exception:
+            dates = set()
+        _shared_cache = dates
+    return _shared_cache
 
 
 # ------------------------------------------------------------------ fetching
@@ -333,7 +357,20 @@ def write_workbook(rows, path=XLSX_PATH):
         letter = get_column_letter(col)
         ws.column_dimensions[letter].width = WIDTHS.get(FIELDS[col - 1], 14)
 
+    # One row per symbol. Rows arrive newest date first, biggest mover first
+    # within a date, so the first occurrence is the one to keep; later dates for
+    # a name already shown are dropped from the workbook only - the CSV keeps
+    # every session as the permanent record.
+    seen = set()
+    unique = []
     for row in rows:
+        symbol = row.get("symbol")
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        unique.append(row)
+
+    for row in unique:
         ws.append([_text_to_cell(f, row.get(f, "")) for f in FIELDS])
 
     for col, field in enumerate(FIELDS, start=1):
@@ -346,6 +383,7 @@ def write_workbook(rows, path=XLSX_PATH):
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(FIELDS))}{max(ws.max_row, 1)}"
     wb.save(path)
+    return len(unique)
 
 
 def merge_rows(existing, date_str, new_rows):
@@ -490,15 +528,17 @@ def report_failure(token, chat_id, date_str, stage, exc):
 def is_trading_day(day):
     if day.weekday() >= 5:
         return False
+    if day.isoformat() in shared_holiday_dates():
+        return False
     return day.strftime("%m-%d") not in NSE_FIXED_HOLIDAYS
 
 
 def run(args, day, date_str):
     """The actual job. Raises on anything unexpected."""
     if not args.force and not is_trading_day(day):
-        return {"status": "closed",
-                "message": f"<b>Price movers - {date_str}</b>\n"
-                           f"No NSE session today (weekend or holiday)."}
+        # Weekend or holiday: nothing to send. Repeating this every slot is noise
+        # (and GitHub's late schedule can fire several), so stay silent.
+        return {"status": "closed", "message": ""}
 
     # A delayed trigger can land at any hour. Before the session has closed
     # there is no EOD data for today - the feed still serves yesterday's, which
@@ -549,10 +589,11 @@ def run(args, day, date_str):
 
     write_rows(merged, csv_path)
     xlsx_path = Path(args.xlsx)
-    write_workbook(merged, xlsx_path)
+    unique_count = write_workbook(merged, xlsx_path)
     dates = len({r["date"] for r in merged})
     print(f"{date_str}: wrote {len(new_rows)} rows; file now holds "
-          f"{len(merged)} rows across {dates} dates")
+          f"{len(merged)} rows across {dates} dates; "
+          f"workbook shows {unique_count} unique symbols")
 
     # The file is the message. Only a one-line label rides along with it.
     caption = f"Price movers {date_str} - {len(new_rows)} rows"
@@ -605,6 +646,10 @@ def main(argv=None):
 
         if result["status"] == "already":
             print(f"{date_str}: already recorded - nothing to do.")
+            return 0
+
+        if result["status"] == "closed":
+            print(f"{date_str}: no NSE session (weekend or holiday) - nothing sent.")
             return 0
 
         if args.no_telegram:
